@@ -59,6 +59,34 @@
     countdown(info.left);
     gate(info);
   }
+  /** 進度圈：白色頁面（投影片比例）＋正中央圓圈。等待時會慢慢往目標推進，不會卡在同一點 */
+  function makeLoader() {
+    const R = 27, C = 2 * Math.PI * R, NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('viewBox', '0 0 64 64'); svg.setAttribute('class', 'sh-ring'); svg.setAttribute('aria-hidden', 'true');
+    const c0 = document.createElementNS(NS, 'circle'), c1 = document.createElementNS(NS, 'circle');
+    [c0, c1].forEach((c) => { c.setAttribute('cx', '32'); c.setAttribute('cy', '32'); c.setAttribute('r', String(R)); c.setAttribute('fill', 'none'); c.setAttribute('stroke-width', '6'); svg.appendChild(c); });
+    c0.setAttribute('class', 'sh-ring-bg'); c1.setAttribute('class', 'sh-ring-fg');
+    c1.setAttribute('stroke-dasharray', String(C)); c1.setAttribute('transform', 'rotate(-90 32 32)');
+    const pct = el('span', { class: 'sh-pct' });
+    const lmsg = el('span', { class: 'sh-lmsg', 'aria-live': 'polite' });
+    const node = el('div', { class: 'sh-load' }, [el('div', { class: 'sh-ringbox' }, [svg, pct]), lmsg]);
+    let p = 0, target = 0, t = 0;
+    const draw = () => { c1.setAttribute('stroke-dashoffset', String(C * (1 - p))); pct.textContent = Math.round(p * 100) + '%'; };
+    const L = {
+      node: node,
+      msg(text) { lmsg.textContent = text; return L; },
+      set(v) { p = Math.max(p, Math.min(1, v)); target = Math.max(target, p); draw(); return L; },
+      creep(to) {   // 慢慢推到 to（每次走剩下距離的 6%，所以不會先到）
+        target = Math.max(target, Math.min(0.99, to));
+        if (!t) t = setInterval(() => { if (p < target - 0.002) { p += (target - p) * 0.06; draw(); } }, 120);
+        return L;
+      },
+      stop() { clearInterval(t); t = 0; node.remove(); }
+    };
+    draw();
+    return L;
+  }
+
   function gate(info) {
     let saved = '';
     try { saved = sessionStorage.getItem('gd_share_name') || ''; } catch (e) { /* 不支援 */ }
@@ -74,32 +102,42 @@
       if (!pw.value.trim()) { err.textContent = '請輸入密碼'; pw.focus(); return; }
       if (!agree.checked) { err.textContent = '請先勾選同意'; agree.focus(); return; }
       btn.disabled = true; btn.textContent = '核對中…';
+      // 一按就切到白色頁面＋進度圈（核對密碼這段最久，不讓畫面停在輸入框）
+      const LD = makeLoader().msg('核對名稱和密碼…').set(0.03).creep(0.3);
+      paint([el('div', { class: 'sh-head' }, [el('h1', { text: info.name }), el('span', { class: 'sh-muted', text: '觀看者：' + name.value.trim() })]),
+        el('div', { class: 'sh-stage' }, [LD.node])]);
       try {
         S = await call('share.open', { t: token, name: name.value.trim(), pw: pw.value.trim(), agree: true });
         try { sessionStorage.setItem('gd_share_name', name.value.trim()); } catch (e) { /* 不支援 */ }
         countdown(S.left);
-        view();
+        LD.set(0.3);
+        view(LD);
       } catch (e) {
+        LD.stop();
         if (/失效/.test(e.message)) { dead(); return; }
+        paint([card]);   // 回到輸入畫面，名稱和密碼都還在
+        if (/鎖|太多次/.test(e.message)) { btn.disabled = true; btn.textContent = '請 10 分鐘後再試'; err.textContent = e.message; return; }
         err.textContent = e.message; btn.disabled = false; btn.textContent = '開始觀看';
+        pw.focus();
       }
     };
     btn.addEventListener('click', go);
     [name, pw].forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); }));
     [name, pw, agree].forEach((i) => i.addEventListener('input', () => { err.textContent = ''; }));
-    paint([el('div', { class: 'sh-card' }, [
+    const card = el('div', { class: 'sh-card' }, [
       el('h1', { text: info.name }),
       el('p', { class: 'sh-muted', text: 'GDAUDIO Academy 提供・' + info.expires + ' 前有效・只能線上觀看' }),
       el('label', { for: 'sh-name', text: '您的名稱（公司／姓名）' }), name,
       el('label', { for: 'sh-pw', text: '密碼' }), pw,
       el('label', { class: 'sh-agree', for: 'sh-agree' }, [agree, el('span', { text: '我了解：畫面上會印出我的名稱與識別碼，本文件僅供觀看，截圖、翻拍或外流皆可追查到我。' })]),
       err, btn
-    ])]);
+    ]);
+    paint([card]);
     (saved ? pw : name).focus();
   }
 
   /* ---------- 觀看 ---------- */
-  function wm(seed) { return { text: S.viewer + ' ' + S.at, code: S.code, seed: seed }; }
+  function wm(seed) { return { text: S.viewer, code: S.code, time: String(S.at || '').replace(/^\d{4}\//, '').replace(/^0/, ''), seed: seed }; }
   function b64ToU8(s) { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
   async function fetchFile(extra, onProg) {
     const parts = [];
@@ -132,20 +170,23 @@
   }
   function fail(e) { if (/失效|重新開啟|時間到/.test(e.message)) dead(e.message); else main.appendChild(el('p', { class: 'sh-err', text: '打不開：' + e.message })); }
 
-  async function view() {
+  async function view(LD) {
     window.GDWM.protect();
+    LD = LD || makeLoader();
     const head = el('div', { class: 'sh-head' }, [el('h1', { text: S.name }), el('span', { class: 'sh-muted', text: '觀看者：' + S.viewer })]);
     const note = el('p', { class: 'sh-note', text: '本文件由 GDAUDIO Academy 提供，僅供線上觀看。畫面含觀看者名稱與識別碼，到期後無法開啟。' });
-    if (S.kind === 'article') return article(head, note);
+    if (S.kind === 'article') { LD.stop(); return article(head, note); }
     if (S.mime && /^image\//.test(S.mime)) {
       const stage = el('div', { class: 'sh-stage wm-stage' });
-      const cvs = el('canvas', { role: 'img', 'aria-label': S.name });
-      stage.appendChild(cvs);
+      const cvs = el('canvas', { role: 'img', 'aria-label': S.name, class: 'sh-hide' });
+      stage.appendChild(cvs); stage.appendChild(LD.node);
+      LD.msg('下載圖片…').creep(0.9);
       paint([head, stage, note]);
-      try { const f = await fetchFile(); await imgToCanvas(cvs, u8ToDataUrl(f.bytes, f.mime), 1); report(1, 1); } catch (e) { fail(e); }
+      try { const f = await fetchFile(null, (p) => LD.set(0.3 + p * 0.6)); await imgToCanvas(cvs, u8ToDataUrl(f.bytes, f.mime), 1); LD.set(1); LD.stop(); cvs.classList.remove('sh-hide'); report(1, 1); }
+      catch (e) { LD.stop(); cvs.classList.remove('sh-hide'); fail(e); }
       return;
     }
-    return pdf(head, note);
+    return pdf(head, note, LD);
   }
 
   async function article(head, note) {
@@ -169,26 +210,30 @@
     report(1, 1);
   }
 
-  async function pdf(head, note) {
+  async function pdf(head, note, LD) {
     const stage = el('div', { class: 'sh-stage wm-stage' });
-    const cv = el('canvas', { role: 'img', 'aria-label': S.name });
+    const cv = el('canvas', { role: 'img', 'aria-label': S.name, class: 'sh-hide' });
     stage.appendChild(cv);
-    const msg = el('p', { class: 'sh-muted', text: '載入文件中…' });
+    stage.appendChild(LD.node);
     const prev = el('button', { class: 'sh-btn2', type: 'button', text: '← 上一頁' });
     const next = el('button', { class: 'sh-btn2', type: 'button', text: '下一頁 →' });
     const pn = el('span', { class: 'sh-pn', 'aria-live': 'polite' });
     const full = el('button', { class: 'sh-btn2', type: 'button', text: '⛶ 全螢幕' });
-    paint([head, stage, msg, el('div', { class: 'sh-ctl' }, [prev, pn, next, full]), note]);
+    prev.disabled = true; next.disabled = true; full.disabled = true; pn.textContent = '— / —';
+    paint([head, stage, el('div', { class: 'sh-ctl' }, [prev, pn, next, full]), note]);
     let doc, N = 0, page = 1, busy = false, want = 0, fs = null, hideT = 0;
     try {
-      const f = await fetchFile(null, (p) => { msg.textContent = '載入文件中… ' + Math.round(p * 100) + '%'; });
+      LD.msg('下載文件…').creep(0.8);
+      const f = await fetchFile(null, (p) => LD.set(0.3 + p * 0.5));
+      LD.set(0.82).msg('準備顯示…').creep(0.97);
       await loadScript('lib/pdf.min.js');
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
       doc = await window.pdfjsLib.getDocument({ data: f.bytes, isEvalSupported: false, disableAutoFetch: true }).promise;
       f.bytes = null;
-    } catch (e) { msg.textContent = ''; fail(e); return; }
-    msg.textContent = '';
+    } catch (e) { LD.stop(); cv.classList.remove('sh-hide'); fail(e); return; }
+    LD.set(0.92);
     N = doc.numPages;
+    full.disabled = false;
     async function render(n) {
       want = n;
       if (busy) return;
@@ -208,6 +253,7 @@
           const ctx = tgt.getContext('2d');
           await pg.render({ canvasContext: ctx, viewport: vp }).promise;
           window.GDWM.draw(ctx, tgt.width, tgt.height, wm(p));
+          if (LD.node.parentNode) { LD.set(1); LD.stop(); cv.classList.remove('sh-hide'); }
           page = p;
           pn.textContent = p + ' / ' + N;
           prev.disabled = p <= 1; next.disabled = p >= N;
